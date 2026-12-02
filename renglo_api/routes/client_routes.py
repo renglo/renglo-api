@@ -7,9 +7,10 @@ AuthController, BlueprintController, DataController, or SchdController.
 from flask import Blueprint, jsonify, request
 
 from renglo.auth.auth_controller import AuthController
-from renglo.auth.request_identity import auth_required, current_claims
+from renglo.auth.request_identity import auth_required, current_claims, current_identity
 from renglo.blueprint.blueprint_controller import BlueprintController
 from renglo.data.data_controller import DataController
+from renglo.schd.schd_controller import SchdController
 
 from ..client.contracts import (
     clone_schema,
@@ -61,6 +62,11 @@ from ..client.documents import (
     query_documents as search_documents,
     update_document as patch_document,
 )
+from ..client.projects import (
+    assign_extension as grant_extension,
+    create_project as open_project,
+    list_projects as read_projects,
+)
 
 
 app_client = Blueprint('app_client', __name__, url_prefix='/v1')
@@ -68,15 +74,17 @@ app_client = Blueprint('app_client', __name__, url_prefix='/v1')
 DAC = None
 AUC = None
 BPC = None
+SHC = None
 
 
 @app_client.record_once
 def on_load(state):
-    global DAC, AUC, BPC
+    global DAC, AUC, BPC, SHC
     config = state.app.renglo_config
     DAC = DataController(config=config)
     AUC = AuthController(config=config)
     BPC = BlueprintController(config=config)
+    SHC = SchdController(config=config)
 
 
 def _scope(project_id):
@@ -108,6 +116,41 @@ def _respond(result):
         body, status = result
         return jsonify(body), status
     return jsonify(result), 200
+
+
+@app_client.route('/projects', methods=['GET'])
+@auth_required
+def list_project():
+    user_id = (current_identity() or {}).get("user_id") or ""
+    return _respond(read_projects(AUC, user_id))
+
+
+@app_client.route('/projects', methods=['POST'])
+@auth_required
+def create_project():
+    body = _json()
+    user_id = (current_identity() or {}).get("user_id") or ""
+    return _respond(open_project(
+        AUC,
+        user_id,
+        body.get("name"),
+        body.get("org"),
+        body.get("teams"),
+    ))
+
+
+@app_client.route('/projects/<string:project_id>/extensions', methods=['POST'])
+@auth_required
+def assign_project_extension(project_id):
+    body = _json()
+    user_id = (current_identity() or {}).get("user_id") or ""
+    return _respond(grant_extension(
+        AUC,
+        SHC,
+        user_id,
+        project_id,
+        body.get("handle"),
+    ))
 
 
 def _document_fields(body):

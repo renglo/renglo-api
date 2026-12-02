@@ -627,6 +627,72 @@ def delete_portfolio(portfolio_id):
     return jsonify(response['document']), response['status']
 
 
+def _maintainer_target(payload):
+    payload = payload or {}
+    return {
+        "maintainer_id": payload.get("user_id") or "",
+        "email": payload.get("email") or "",
+    }
+
+
+@app_auth.route('/portfolios/<string:portfolio_id>/role', methods=['GET'])
+@auth_required
+def portfolio_role(portfolio_id):
+    if not authorization_check('_auth', 'portfolioRole', entity_id=portfolio_id):
+        return jsonify({"success": False, "message": "Unauthorized", "status": 403}), 403
+    response = AUC.portfolio_role(portfolio_id, user_id=get_current_user())
+    if not response['success']:
+        return jsonify(response), response['status']
+    return jsonify(response['document']), response['status']
+
+
+@app_auth.route('/portfolios/<string:portfolio_id>/maintainers', methods=['GET'])
+@auth_required
+def list_portfolio_maintainers(portfolio_id):
+    if not authorization_check('_auth', 'listPortfolioMaintainers', entity_id=portfolio_id):
+        return jsonify({"success": False, "message": "Unauthorized", "status": 403}), 403
+    response = AUC.list_portfolio_maintainers(
+        portfolio_id,
+        user_id=get_current_user(),
+    )
+    if not response['success']:
+        return jsonify(response), response['status']
+    return jsonify(response['document']), response['status']
+
+
+@app_auth.route('/portfolios/<string:portfolio_id>/maintainers', methods=['POST'])
+@auth_required
+def assign_portfolio_maintainer(portfolio_id):
+    if not authorization_check('_auth', 'assignPortfolioMaintainer', entity_id=portfolio_id):
+        return jsonify({"success": False, "message": "Unauthorized", "status": 403}), 403
+    payload = request.get_json()
+    if payload is None:
+        return jsonify({"success": False, "message": "Invalid JSON", "status": 400}), 400
+    target = _maintainer_target(payload)
+    response = AUC.assign_portfolio_maintainer(
+        portfolio_id,
+        user_id=get_current_user(),
+        **target,
+    )
+    return jsonify(response), response['status']
+
+
+@app_auth.route(
+    '/portfolios/<string:portfolio_id>/maintainers/<string:user_id>',
+    methods=['DELETE'],
+)
+@auth_required
+def remove_portfolio_maintainer(portfolio_id, user_id):
+    if not authorization_check('_auth', 'removePortfolioMaintainer', entity_id=portfolio_id):
+        return jsonify({"success": False, "message": "Unauthorized", "status": 403}), 403
+    response = AUC.remove_portfolio_maintainer(
+        portfolio_id,
+        maintainer_id=user_id,
+        user_id=get_current_user(),
+    )
+    return jsonify(response), response['status']
+
+
 
 
 #-------------------------------------------------ROUTES/ORGS
