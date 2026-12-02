@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "renglo-api"
-version = "0.0.19"
+version = "0.0.20rc1"
 description = "API layer for Renglo applications"
 license = { text = "MIT" }
 authors = [
@@ -40,4 +40,4 @@ include = ["renglo_api*"]
 renglo_api = ["static/**/*"]
 
 [tool.renglo]
-platform = "0.1.17"
+platform = "0.1.18"
