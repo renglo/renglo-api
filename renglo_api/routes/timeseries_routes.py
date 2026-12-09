@@ -58,6 +58,13 @@ def _dimensions(name):
     return [value for value in values if value != ""]
 
 
+def _optional_dimensions(name):
+    """Missing means every coordinate branch. Present, even empty, is exact."""
+    if name not in request.args:
+        return None
+    return _dimensions(name)
+
+
 @app_timeseries.route("/<string:portfolio>/<string:org>/<string:key>", methods=["POST"])
 @auth_required
 def route_put(portfolio, org, key):
@@ -107,6 +114,6 @@ def route_get(portfolio, org, key):
             start=request.args.get("start"),
             end=request.args.get("end"),
             resolution=request.args.get("resolution"),
-            dimensions=_dimensions("dimensions"),
+            dimensions=_optional_dimensions("dimensions"),
         )
     )
