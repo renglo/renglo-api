@@ -65,7 +65,8 @@ def load_env_config(config_path=None):
     # Load from environment variables (takes precedence over file)
     # This is critical for Lambda/Docker deployments
     env_var_keys = [
-        'WL_NAME', 'BASE_URL', 'FE_BASE_URL', 'INVITE_FE_BASE_URL', 'DOC_BASE_URL',
+        'WL_NAME', 'CLOUD', 'KEY_VAULT_URL',
+        'BASE_URL', 'FE_BASE_URL', 'INVITE_FE_BASE_URL', 'DOC_BASE_URL',
         'FROM_EMAIL',
         'APP_FE_BASE_URL', 'CORS_ALLOWED_ORIGINS', 'ROLE_ARN', 'EVENTBRIDGE_EMULATOR_URL',
         'DYNAMODB_ENTITY_TABLE', 'DYNAMODB_BLUEPRINT_TABLE', 
@@ -140,7 +141,8 @@ def get_config_for_lambda():
         'BEDROCK_MODELS',
         'WEBSOCKET_CONNECTIONS', 'BASE_URL', 'FE_BASE_URL',
         'INVITE_FE_BASE_URL', 'FROM_EMAIL',
-        'AGENT_API_OUTPUT', 'AGENT_API_HANDLER', 'S3_BUCKET_NAME'
+        'AGENT_API_OUTPUT', 'AGENT_API_HANDLER', 'S3_BUCKET_NAME',
+        'WL_NAME', 'CLOUD', 'KEY_VAULT_URL',
     ]
     
     for key in env_var_keys:
