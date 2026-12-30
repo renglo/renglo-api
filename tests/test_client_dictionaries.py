@@ -1,26 +1,22 @@
-"""Dictionary drafts, publish, clone, and pull."""
+"""Dictionary drafts and publish."""
 from __future__ import annotations
 
 import unittest
 
-from renglo.blueprint.dictionary_format import dictionary_skeleton
 from renglo_api.client.dictionaries import (
-    clone_dictionary,
-    commit_dictionary,
     deprecate_dictionary,
     get_dictionary,
     list_dictionaries,
     list_dictionary_versions,
     new_dictionary,
     publish_dictionary,
-    pull_dictionary,
+    transform_dictionary,
 )
 
 
 class _Dictionaries:
     def __init__(self):
         self.docs = {}
-        self.remote = {}
 
     def list_dictionary_versions(self, handle, name):
         items = [
@@ -56,12 +52,6 @@ class _Dictionaries:
         self.docs.pop((handle, name, version), None)
         return {"success": True, "status": 200}
 
-    def fetch_dictionary(self, uri):
-        document = self.remote.get(uri)
-        if document is None:
-            return {"success": False, "message": "Dictionary URI could not be read", "status": 400}
-        return document
-
 
 def _term(dictionary, key, label, inverse=None, mappings=None):
     item = {
@@ -94,94 +84,134 @@ class DictionaryContractTests(unittest.TestCase):
         created, status = new_dictionary(self.blueprints, "portfolio", "food", {})
         self.assertEqual(status, 201)
         self.assertEqual(created["name"], "food")
-        self.assertEqual(created["id"], "food.x.y.z")
+        self.assertEqual(created["id"], "food.0.0.0+draft.0")
         self.assertEqual(created["description"], "")
         self.assertEqual(created["terms"], {})
-        self.assertEqual(created["version"], "x.y.z")
+        self.assertEqual(created["version"], "0.0.0+draft.0")
         self.assertEqual(created["status"], "draft")
         self.assertEqual(created["origin"], "")
-        self.assertEqual(self.blueprints.docs[("portfolio", "food", "x.y.z")]["irn"], "irn:dictionary:portfolio:food")
+        self.assertEqual(created["transformations"], [])
+        self.assertEqual(
+            self.blueprints.docs[("portfolio", "food", "0.0.0+draft.0")]["irn"],
+            "irn:dictionary:portfolio:food",
+        )
         again, again_status = new_dictionary(self.blueprints, "portfolio", "food", {})
         self.assertEqual(again_status, 409)
         self.assertEqual(again["error"]["type"], "DictionaryExists")
-        self.assertIn("commitDictionary", again["message"])
+        self.assertIn("transformDictionary", again["message"])
 
-    def test_commit_updates_the_draft_and_publish_bumps_from_the_change(self):
-        new_dictionary(self.blueprints, "portfolio", "food", {})
-        committed, commit_status = commit_dictionary(self.blueprints, "portfolio", "food", _food())
-        self.assertEqual(commit_status, 200)
-        self.assertEqual(committed["version"], "x.y.z")
-        self.assertEqual(committed["id"], "food.x.y.z")
-        self.assertEqual(committed["terms"]["food"]["id"], "food.food")
+    def test_transform_updates_the_draft_and_publish_bumps_from_the_change(self):
+        new_dictionary(self.blueprints, "portfolio", "food", _food())
 
         published, publish_status = publish_dictionary(self.blueprints, "portfolio", "food")
         self.assertEqual(publish_status, 200)
         self.assertEqual(published["version"], "1.0.0")
         self.assertEqual(published["id"], "food.1.0.0")
         self.assertEqual(published["status"], "final")
+        self.assertEqual(published["transformations"], [])
+        self.assertEqual(published["terms"]["food"]["id"], "food.food")
         current, _status = get_dictionary(self.blueprints, "portfolio", "food")
-        self.assertEqual(current["version"], "x.y.z")
-        self.assertEqual(current["status"], "draft")
+        self.assertEqual(current["version"], "1.0.0")
+        self.assertEqual(current["status"], "final")
 
-        commit_dictionary(self.blueprints, "portfolio", "food", {"description": "A menu dictionary."})
+        patch_steps = [{"op": "set", "key": "description", "value": "A menu dictionary."}]
+        edited, status = transform_dictionary(self.blueprints, "portfolio", "food", patch_steps)
+        self.assertEqual(status, 200)
+        self.assertEqual(edited["version"], "1.0.0+draft.1")
+        self.assertEqual(edited["id"], "food.1.0.0+draft.1")
+        self.assertEqual(edited["status"], "draft")
         patched, _status = publish_dictionary(self.blueprints, "portfolio", "food")
         self.assertEqual(patched["version"], "1.0.1")
         self.assertEqual(patched["id"], "food.1.0.1")
+        self.assertEqual(patched["transformations"], patch_steps)
 
-        commit_dictionary(self.blueprints, "portfolio", "food", _food(extra=True))
+        minor_steps = [
+            {"op": "addTerm", "key": "fruit", "term": {"label": "Fruit", "description": "Fruit."}},
+            {"op": "addMapping", "term": "fruit", "value": "apple"},
+        ]
+        transform_dictionary(self.blueprints, "portfolio", "food", minor_steps)
         added, _status = publish_dictionary(self.blueprints, "portfolio", "food")
         self.assertEqual(added["version"], "1.1.0")
+        self.assertEqual(added["terms"]["fruit"]["id"], "food.fruit")
+        self.assertEqual(added["terms"]["fruit"]["external_mappings"], ["apple"])
+        self.assertEqual(added["transformations"], minor_steps)
 
-        commit_dictionary(self.blueprints, "portfolio", "food", _food())
+        transform_dictionary(self.blueprints, "portfolio", "food", [{"op": "removeTerm", "key": "fruit"}])
         major, _status = publish_dictionary(self.blueprints, "portfolio", "food")
         self.assertEqual(major["version"], "2.0.0")
 
         listed, _status = list_dictionary_versions(self.blueprints, "portfolio", "food")
         versions = [item["version"] for item in listed["items"]]
-        self.assertEqual(versions, ["1.0.0", "1.0.1", "1.1.0", "2.0.0", "x.y.z"])
+        self.assertEqual(versions, [
+            "0.0.0+draft.0",
+            "1.0.0",
+            "1.0.0+draft.1",
+            "1.0.1",
+            "1.0.1+draft.1",
+            "1.1.0",
+            "1.1.0+draft.1",
+            "2.0.0",
+        ])
         names, _status = list_dictionaries(self.blueprints, "portfolio")
         self.assertEqual(names, {"items": [{"name": "food"}]})
 
+    def test_renaming_a_term_keeps_the_pair_of_inverses(self):
+        new_dictionary(self.blueprints, "portfolio", "food", _food())
+        publish_dictionary(self.blueprints, "portfolio", "food")
+        renamed, status = transform_dictionary(self.blueprints, "portfolio", "food", [
+            {"op": "renameTerm", "from": "contains", "to": "includes"},
+        ])
+        self.assertEqual(status, 200)
+        self.assertEqual(renamed["terms"]["includes"]["id"], "food.includes")
+        self.assertEqual(renamed["terms"]["belongs_to"]["inverse"], "food.includes")
+        major, _status = publish_dictionary(self.blueprints, "portfolio", "food")
+        self.assertEqual(major["version"], "2.0.0")
+        self.assertEqual(major["transformations"], [{"op": "renameTerm", "from": "contains", "to": "includes"}])
+
+    def test_steps_accumulate_and_a_bad_step_leaves_the_draft(self):
+        new_dictionary(self.blueprints, "portfolio", "food", _food())
+        first, status = transform_dictionary(self.blueprints, "portfolio", "food", [
+            {"op": "set", "key": "description", "value": "One."},
+        ])
+        self.assertEqual(status, 200)
+        self.assertEqual(first["version"], "0.0.0+draft.1")
+        second, status = transform_dictionary(self.blueprints, "portfolio", "food", [
+            {"op": "setTerm", "key": "food", "field": "label", "value": "Foods"},
+        ])
+        self.assertEqual(status, 200)
+        self.assertEqual(second["version"], "0.0.0+draft.2")
+        self.assertEqual([step["op"] for step in second["transformations"]], ["set", "setTerm"])
+        kept, _status = get_dictionary(self.blueprints, "portfolio", "food", "0.0.0+draft.1")
+        self.assertEqual(kept["terms"]["food"]["label"], "Food")
+
+        refused, status = transform_dictionary(self.blueprints, "portfolio", "food", [
+            {"op": "setTerm", "key": "missing", "field": "label", "value": "x"},
+        ])
+        self.assertEqual(status, 400)
+        self.assertEqual(refused["error"]["type"], "InvalidDictionary")
+        self.assertIn("missing", refused["message"])
+        current, _status = get_dictionary(self.blueprints, "portfolio", "food")
+        self.assertEqual(current["version"], "0.0.0+draft.2")
+
     def test_a_one_sided_inverse_is_refused(self):
-        new_dictionary(self.blueprints, "portfolio", "food", {})
-        broken = _food()
-        del broken["terms"]["contains"]["inverse"]
-        refused, status = commit_dictionary(self.blueprints, "portfolio", "food", broken)
+        new_dictionary(self.blueprints, "portfolio", "food", _food())
+        refused, status = transform_dictionary(self.blueprints, "portfolio", "food", [
+            {"op": "setTerm", "key": "contains", "field": "inverse", "value": "food.food"},
+        ])
         self.assertEqual(status, 400)
         self.assertEqual(refused["error"]["type"], "InvalidDictionary")
         self.assertIn("do not reverse each other", refused["message"])
 
-    def test_a_cloned_dictionary_rejects_commit_and_pulls_its_origin(self):
-        remote = dictionary_skeleton("food")
-        remote["version"] = "1.0.0"
-        remote["id"] = "food.1.0.0"
-        remote["status"] = "final"
-        remote["description"] = "Edible things."
-        self.blueprints.remote["https://example.test/_dictionary/public/food/1.0.0"] = remote
-        latest = dictionary_skeleton("food")
-        latest.update(_food())
-        latest["version"] = "1.1.0"
-        latest["id"] = "food.1.1.0"
-        latest["status"] = "final"
-        self.blueprints.remote["https://example.test/_dictionary/public/food/last"] = latest
-
-        cloned, status = clone_dictionary(
-            self.blueprints, "portfolio", "https://example.test/_dictionary/public/food/1.0.0"
-        )
-        self.assertEqual(status, 201)
-        self.assertEqual(cloned["origin"], "https://example.test/_dictionary/public/food/1.0.0")
-        self.assertEqual(cloned["version"], "1.0.0")
-        self.assertEqual(cloned["id"], "food.1.0.0")
-        refused, refused_status = commit_dictionary(self.blueprints, "portfolio", "food", {"description": "local"})
-        self.assertEqual(refused_status, 400)
-        self.assertEqual(refused["error"]["type"], "ClonedDictionary")
-        self.assertIn("pullDictionary", refused["message"])
-
-        pulled, pull_status = pull_dictionary(self.blueprints, "portfolio", "food")
-        self.assertEqual(pull_status, 200)
-        self.assertEqual(pulled["version"], "1.1.0")
-        self.assertEqual(pulled["terms"]["food"]["id"], "food.food")
-        self.assertNotIn(("portfolio", "food", "1.0.0"), self.blueprints.docs)
+    def test_transform_needs_at_least_one_step(self):
+        new_dictionary(self.blueprints, "portfolio", "food", {})
+        refused, status = transform_dictionary(self.blueprints, "portfolio", "food", [])
+        self.assertEqual(status, 400)
+        self.assertEqual(refused["error"]["type"], "InvalidDictionary")
+        missing, status = transform_dictionary(self.blueprints, "portfolio", "nothing", [
+            {"op": "set", "key": "description", "value": "x"},
+        ])
+        self.assertEqual(status, 404)
+        self.assertEqual(missing["error"]["type"], "DictionaryNotFound")
 
     def test_deprecate_marks_one_version(self):
         new_dictionary(self.blueprints, "portfolio", "food", {})
@@ -191,5 +221,30 @@ class DictionaryContractTests(unittest.TestCase):
         self.assertEqual(deprecated["status"], "deprecated")
         self.assertEqual(deprecated["version"], "1.0.0")
         self.assertEqual(deprecated["id"], "food.1.0.0")
-        draft, _status = get_dictionary(self.blueprints, "portfolio", "food", "x.y.z")
+        draft, _status = get_dictionary(self.blueprints, "portfolio", "food", "0.0.0+draft.0")
         self.assertEqual(draft["status"], "draft")
+
+    def test_a_placeholder_draft_from_an_older_release_is_the_neutral_version(self):
+        new_dictionary(self.blueprints, "portfolio", "food", _food())
+        document = self.blueprints.docs.pop(("portfolio", "food", "0.0.0+draft.0"))
+        document["version"] = "x.y.z"
+        document["id"] = "food.x.y.z"
+        self.blueprints.docs[("portfolio", "food", "x.y.z")] = document
+
+        current, status = get_dictionary(self.blueprints, "portfolio", "food")
+        self.assertEqual(status, 200)
+        self.assertEqual(current["version"], "x.y.z")
+        edited, status = transform_dictionary(self.blueprints, "portfolio", "food", [
+            {"op": "set", "key": "description", "value": "Moved on."},
+        ])
+        self.assertEqual(status, 200)
+        self.assertEqual(edited["version"], "0.0.0+draft.1")
+        self.assertEqual(edited["id"], "food.0.0.0+draft.1")
+        published, _status = publish_dictionary(self.blueprints, "portfolio", "food")
+        self.assertEqual(published["version"], "1.0.0")
+        listed, _status = list_dictionary_versions(self.blueprints, "portfolio", "food")
+        self.assertEqual([item["version"] for item in listed["items"]], ["x.y.z", "0.0.0+draft.1", "1.0.0"])
+
+
+if __name__ == "__main__":
+    unittest.main()

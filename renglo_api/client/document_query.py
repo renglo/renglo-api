@@ -1,44 +1,18 @@
 """Translate a /v1 document query into the operators DataController already accepts.
 
-A filter is answered only when it is a prefix of a path, time, or geo index.
-This module does not build DynamoDB expressions.
+A query names an indexed field and a prefix of its value. This module does not
+build DynamoDB expressions.
 """
 
 from __future__ import annotations
+
+from renglo.data.collection_index import indexed_fields, slot_for_field, slot_mapping
 
 
 class DocumentQueryError(Exception):
     def __init__(self, error_type, message):
         super().__init__(message)
         self.error_type = error_type
-
-
-def _names(value):
-    if value is None:
-        return []
-    if isinstance(value, str):
-        text = value.strip()
-        return [text] if text else []
-    if isinstance(value, list):
-        return [str(item) for item in value if str(item).strip()]
-    return []
-
-
-def _indexes(blueprint):
-    indexes = (blueprint or {}).get("indexes") or {}
-    if not isinstance(indexes, dict):
-        return [], [], []
-    return (
-        _names(indexes.get("path")),
-        _names(indexes.get("time")),
-        _names(indexes.get("geo")),
-    )
-
-
-def _is_prefix(keys, fields):
-    if not keys or not fields or len(keys) > len(fields):
-        return False
-    return list(fields[: len(keys)]) == list(keys)
 
 
 def sort_direction(sort):
@@ -57,52 +31,47 @@ def sort_direction(sort):
     return "asc"
 
 
-def _joined(keys, filt):
-    return ":".join("" if filt.get(key) is None else str(filt.get(key)) for key in keys)
+def _listed(blueprint):
+    names = [item["field"] for item in indexed_fields(blueprint)]
+    return ", ".join(names) if names else "none"
 
 
 def translate_document_query(blueprint, query):
     """Return the operator payload get_a_b_query already accepts.
 
-    Raises DocumentQueryError(UnindexedFilter) when no index can answer it.
+    Raises DocumentQueryError when the field is not indexed.
     """
     query = query or {}
-    filt = query.get("filter") or {}
-    if not isinstance(filt, dict):
-        raise DocumentQueryError("UnindexedFilter", "filter must be an object")
     direction = sort_direction(query.get("sort"))
-    keys = [str(key) for key in filt.keys()]
-    path, time_fields, geo = _indexes(blueprint)
-
-    if not keys:
-        if path or geo:
-            return {"operator": "begins_with", "value": "", "sort": direction}
-        if time_fields:
-            return {"operator": "chrono", "value": "", "sort": direction}
+    mapping, error = slot_mapping(blueprint)
+    if error:
+        raise DocumentQueryError("UnindexedFilter", error)
+    indexed = indexed_fields(blueprint)
+    field = query.get("index")
+    prefix = query.get("prefix")
+    filt = query.get("filter")
+    if not field and isinstance(filt, dict) and len(filt) == 1:
+        field = next(iter(filt))
+        if prefix is None:
+            prefix = filt.get(field)
+    if not field and len(indexed) == 1:
+        field = indexed[0]["field"]
+    if not field and mapping.get("a") == "":
+        return {"operator": "begins_with", "value": "" if prefix is None else str(prefix), "sort": direction}
+    if not field:
         raise DocumentQueryError(
             "UnindexedFilter",
-            "The collection has no index that can answer this query",
+            f"Name an indexed field. Indexed fields: {_listed(blueprint)}",
         )
-
-    if _is_prefix(keys, path):
-        return {"operator": "begins_with", "value": _joined(keys, filt), "sort": direction}
-
-    if _is_prefix(keys, time_fields):
-        return {
-            "operator": "chrono",
-            "value": "",
-            "filter": {
-                "operator": "greater_than",
-                "field": keys[-1],
-                "value": "" if filt.get(keys[-1]) is None else str(filt.get(keys[-1])),
-            },
-            "sort": direction,
-        }
-
-    if _is_prefix(keys, geo):
-        return {"operator": "begins_with", "value": _joined(keys, filt), "sort": direction}
-
-    raise DocumentQueryError(
-        "UnindexedFilter",
-        "Filter is not a prefix of a path, time, or geo index",
-    )
+    if slot_for_field(blueprint, str(field)) is None:
+        raise DocumentQueryError(
+            "UnindexedFilter",
+            f'"{field}" is not indexed. Indexed fields: {_listed(blueprint)}',
+        )
+    value = "" if prefix is None else str(prefix)
+    return {
+        "operator": "begins_with",
+        "value": value,
+        "index": str(field),
+        "sort": direction,
+    }

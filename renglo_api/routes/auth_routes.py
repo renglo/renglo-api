@@ -7,6 +7,10 @@ import json
 from renglo.auth.auth_controller import AuthController
 from renglo.auth.extension_config import initialize_assigned_extension
 from renglo_api.auth_providers import public_auth_providers
+from renglo_api.client.projects import (
+    delete_instance as close_instance,
+    delete_portfolio as close_portfolio,
+)
 from renglo.auth.request_identity import auth_required, current_claims, current_identity
 
 app_auth = Blueprint('app_auth', __name__, template_folder='templates',url_prefix='/_auth')
@@ -611,20 +615,17 @@ def delete_portfolio(portfolio_id):
     if not authorization_check('_auth', 'deletePortfolio', entity_id=portfolio_id):
         return jsonify({"success": False, "message": "Unauthorized", "status": 403}), 403
 
-    data = request.get_json()
-    if data is None:
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
         return jsonify({"success": False, "message": "Invalid JSON", "status": 400}), 400
 
-    data['ip'] = request.headers.get('X-Forwarded-For', request.remote_addr)
-    data['user_id'] = get_current_user()
-    data['portfolio_id'] = portfolio_id
-
-    response = AUC.remove_portfolio_funnel(**data)
-
-    if not response['success']:
-        return jsonify(response), response['status']
-
-    return jsonify(response['document']), response['status']
+    body, status = close_portfolio(
+        AUC,
+        get_current_user(),
+        portfolio_id,
+        confirm_name=data.get("name"),
+    )
+    return jsonify(body), status
 
 
 def _maintainer_target(payload):
@@ -828,22 +829,18 @@ def delete_org(portfolio_id, org_id):
     if not authorization_check('_auth', 'deleteOrgs', entity_id=org_id):
         return jsonify({"success": False, "message": "Unauthorized", "status": 403}), 403
 
-    # Get the request data
-    data = request.get_json()
-    if data is None:
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
         return jsonify({"success": False, "message": "Invalid JSON", "status": 400}), 400
 
-    data['ip'] = request.headers.get('X-Forwarded-For', request.remote_addr)
-    data['user_id'] = get_current_user()
-    data['portfolio_id'] = portfolio_id
-    data['org_id'] = org_id
-
-    response = AUC.remove_org_funnel(**data)
-    
-    if not response['success']:
-        return jsonify(response), response['status']
-    
-    return jsonify(response['document']), response['status']
+    body, status = close_instance(
+        AUC,
+        get_current_user(),
+        portfolio_id,
+        org_id,
+        confirm_name=data.get("name"),
+    )
+    return jsonify(body), status
 
 
 #-------------------------------------------------ROUTES/RINGS
