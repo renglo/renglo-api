@@ -1,4 +1,4 @@
-"""/v1 document translation: query operators, collections, and document writes."""
+"""/v1 document translation: query operators and document writes."""
 from __future__ import annotations
 
 import unittest
@@ -7,11 +7,9 @@ from renglo.auth.entity_status import ENTITY_STATUS_DELETED, entity_is_deleted
 from renglo_api.client.data_types import create_data_type, get_data_type, update_data_type
 from renglo_api.client.document_query import DocumentQueryError, translate_document_query
 from renglo_api.client.documents import (
-    create_collection,
     create_document,
-    get_collection,
-    list_collections,
-    parse_project_id,
+    get_document,
+    list_documents,
     query_documents,
 )
 
@@ -19,47 +17,41 @@ from renglo_api.client.documents import (
 BLUEPRINT = {
     "name": "projects",
     "fields": [
-        {"name": "status", "type": "string"},
-        {"name": "ownerId", "type": "string"},
-        {"name": "createdAt", "type": "timestamp"},
+        {"name": "status", "type": "string", "index": "a"},
+        {"name": "ownerId", "type": "string", "index": "b"},
+        {"name": "createdAt", "type": "string"},
         {"name": "location", "type": "string"},
     ],
-    "indexes": {
-        "path": ["status", "ownerId"],
-        "time": ["createdAt"],
-        "geo": ["location"],
-    },
 }
 
 
 class QueryTranslationTests(unittest.TestCase):
     def test_path_prefix_becomes_begins_with_and_sort_desc_passes_through(self):
         translated = translate_document_query(BLUEPRINT, {
-            "filter": {"status": "active"},
+            "index": "status",
+            "prefix": "active",
             "sort": [{"field": "createdAt", "direction": "desc"}],
         })
         self.assertEqual(translated["operator"], "begins_with")
         self.assertEqual(translated["value"], "active")
+        self.assertEqual(translated["index"], "status")
         self.assertEqual(translated["sort"], "desc")
-        both = translate_document_query(BLUEPRINT, {
-            "filter": {"status": "active", "ownerId": "user-1"},
-            "sort": "asc",
-        })
-        self.assertEqual(both["value"], "active:user-1")
-        self.assertEqual(both["sort"], "asc")
+        named = translate_document_query(BLUEPRINT, {"index": "ownerId", "prefix": "user-1", "sort": "asc"})
+        self.assertEqual(named["value"], "user-1")
+        self.assertEqual(named["sort"], "asc")
 
-    def test_time_and_geo_use_the_existing_operators(self):
-        timed = translate_document_query(BLUEPRINT, {"filter": {"createdAt": 17234432453}})
-        self.assertEqual(timed["operator"], "chrono")
-        self.assertEqual(timed["filter"]["value"], "17234432453")
-        geo = translate_document_query(BLUEPRINT, {"filter": {"location": "9.1,45.2"}})
-        self.assertEqual(geo["operator"], "begins_with")
-        self.assertEqual(geo["value"], "9.1,45.2")
+    def test_one_indexed_field_can_omit_the_name(self):
+        schema = {"fields": [{"name": "status", "index": "a"}, {"name": "ownerId"}]}
+        translated = translate_document_query(schema, {"prefix": "act"})
+        self.assertEqual(translated["index"], "status")
+        self.assertEqual(translated["value"], "act")
 
-    def test_a_filter_that_is_not_a_prefix_is_rejected(self):
+    def test_a_field_that_is_not_indexed_is_rejected(self):
         with self.assertRaises(DocumentQueryError) as caught:
-            translate_document_query(BLUEPRINT, {"filter": {"ownerId": "user-1"}})
+            translate_document_query(BLUEPRINT, {"index": "location", "prefix": "9.1"})
         self.assertEqual(caught.exception.error_type, "UnindexedFilter")
+        self.assertIn("status", str(caught.exception))
+        self.assertIn("ownerId", str(caught.exception))
 
 
 class _Auth:
@@ -152,9 +144,30 @@ class _Data:
     def post_a_b(self, portfolio, org, ring, payload, document_id=None):
         self.seq += 1
         doc_id = document_id or f"id-{self.seq}"
-        item = {"_id": doc_id, "attributes": dict(payload)}
-        self.docs[(ring, doc_id)] = item
+        item = {"_id": doc_id, "attributes": dict(payload), "blueprint_version": "1.0.0"}
+        self.docs[(portfolio, org, ring, doc_id)] = item
         return {"success": True, "item": item}, 200
+
+    def get_a_b_c(self, portfolio, org, ring, idx):
+        item = self.docs.get((portfolio, org, ring, idx))
+        if not item:
+            return {"success": False, "message": "Item could not be retrieved"}
+        body = dict(item.get("attributes") or {})
+        body["_id"] = item["_id"]
+        body["blueprint_version"] = item.get("blueprint_version") or ""
+        return body
+
+    def get_a_b(self, portfolio, org, ring, limit=20, lastkey=None, sort=None):
+        rows = [
+            item for key, item in self.docs.items()
+            if key[0] == portfolio and key[1] == org and key[2] == ring
+        ]
+        rows.sort(key=lambda item: item["_id"])
+        if lastkey:
+            rows = [item for item in rows if item["_id"] > lastkey]
+        page = rows[:limit]
+        last_id = page[-1]["_id"] if len(rows) > limit else None
+        return {"success": True, "items": [dict(item) for item in page], "last_id": last_id}
 
     def get_a_b_query(self, query):
         self.last_query = query
@@ -167,73 +180,78 @@ class DocumentRouteTests(unittest.TestCase):
         self.blueprints = _Blueprints()
         self.data = _Data()
 
-    def test_project_id_splits_on_the_first_dash(self):
-        self.assertEqual(parse_project_id("portfolio-org-west"), ("portfolio", "org-west"))
-        self.assertIsNone(parse_project_id("portfolio"))
+    def test_two_instances_keep_separate_documents_for_one_schema(self):
+        create_data_type(self.blueprints, "film-app", "scenes", {"fields": BLUEPRINT["fields"]})
+        movie_x, status_x = create_document(
+            self.data, self.auth, self.blueprints, "film-app", "movie-x", "scenes",
+            {"status": "active"},
+        )
+        movie_y, status_y = create_document(
+            self.data, self.auth, self.blueprints, "film-app", "movie-y", "scenes",
+            {"status": "active"},
+        )
+        self.assertEqual(status_x, 200)
+        self.assertEqual(status_y, 200)
+        self.assertNotEqual(movie_x["id"], movie_y["id"])
+        stored = {(portfolio, org) for portfolio, org, _ring, _doc in self.data.docs}
+        self.assertEqual(stored, {("film-app", "movie-x"), ("film-app", "movie-y")})
+        self.assertIn(("film-app", "movie-x", "scenes"), self.auth.collections)
+        self.assertIn(("film-app", "movie-y", "scenes"), self.auth.collections)
 
-    def test_create_collection_requires_the_schema_and_does_not_write_one(self):
-        missing, missing_status = create_collection(
-            self.auth, self.blueprints, "portfolio", "org", "projects"
+    def test_a_document_names_a_schema_and_records_the_count_entity(self):
+        missing, missing_status = create_document(
+            self.data, self.auth, self.blueprints, "portfolio", "org", "projects",
+            {"status": "active"},
         )
         self.assertEqual(missing_status, 404)
         self.assertEqual(missing["error"]["type"], "SchemaNotFound")
         self.assertEqual(self.blueprints.docs, {})
+        self.assertEqual(self.auth.collections, {})
 
         create_data_type(self.blueprints, "portfolio", "projects", {"fields": BLUEPRINT["fields"]})
-        created, status = create_collection(
-            self.auth, self.blueprints, "portfolio", "org", "projects", team_id="team-1"
-        )
-        self.assertEqual(status, 201)
-        self.assertEqual(created, {"name": "projects", "count": 0})
-        self.assertNotIn("blueprint", self.auth.collections[("portfolio", "org", "projects")])
-        self.assertNotIn("version", created)
-        self.assertEqual(self.auth.collections[("portfolio", "org", "projects")]["type"], "collection")
-        self.assertEqual(self.auth.links[0][0], "team:collection")
-        again, again_status = create_collection(
-            self.auth, self.blueprints, "portfolio", "org", "projects"
-        )
-        self.assertEqual(again_status, 409)
-        self.assertEqual(again["error"]["type"], "CollectionExists")
-
-    def test_saving_a_document_opens_the_collection_and_a_deleted_entity_returns(self):
-        create_data_type(self.blueprints, "portfolio", "projects", BLUEPRINT)
         saved, status = create_document(
             self.data, self.auth, self.blueprints, "portfolio", "org", "projects",
             {"status": "active"}, team_id="team-1",
         )
         self.assertEqual(status, 200)
         self.assertEqual(saved["id"], "id-1")
-        self.assertEqual(self.auth.collections[("portfolio", "org", "projects")]["type"], "collection")
-        opened, opened_status = get_collection(self.auth, "portfolio", "org", "projects")
-        self.assertEqual(opened_status, 200)
-        self.assertEqual(opened, {"name": "projects", "count": 0})
+        self.assertEqual(saved["schemaVersion"], "1.0.0")
+        self.assertNotIn("blueprint_version", saved)
+        entity = self.auth.collections[("portfolio", "org", "projects")]
+        self.assertEqual(entity["type"], "collection")
+        self.assertEqual(entity["document_count"], 0)
+        self.assertNotIn("blueprint", entity)
+        self.assertEqual(self.auth.links[0][0], "team:collection")
 
-        self.auth.collections[("portfolio", "org", "projects")]["status"] = ENTITY_STATUS_DELETED
-        hidden, hidden_status = get_collection(self.auth, "portfolio", "org", "projects")
-        self.assertEqual(hidden_status, 404)
+        again, again_status = create_document(
+            self.data, self.auth, self.blueprints, "portfolio", "org", "projects",
+            {"status": "active"},
+        )
+        self.assertEqual(again_status, 200)
+        self.assertEqual(len(self.auth.collections), 1)
+
+        entity["status"] = ENTITY_STATUS_DELETED
         create_document(
             self.data, self.auth, self.blueprints, "portfolio", "org", "projects", {"status": "active"}
         )
-        self.assertEqual(self.auth.collections[("portfolio", "org", "projects")]["status"], "active")
-
-        listed, _listed_status = list_collections(self.auth, "portfolio", "org", team_id="team-1")
-        self.assertEqual(listed["items"], [{"name": "projects", "count": 0}])
-        other, _other_status = list_collections(self.auth, "portfolio", "org", team_id="team-2")
-        self.assertEqual(other["items"], [])
+        self.assertEqual(entity["status"], "active")
 
     def test_query_uses_the_schema_path_prefix(self):
         create_data_type(self.blueprints, "portfolio", "projects", BLUEPRINT)
         queried, _status = query_documents(self.data, self.blueprints, "portfolio", "org", "projects", {
-            "filter": {"status": "active"},
+            "index": "status",
+            "prefix": "active",
             "sort": "desc",
             "limit": 5,
         })
         self.assertEqual(queried["items"], [])
         self.assertEqual(self.data.last_query["operator"], "begins_with")
         self.assertEqual(self.data.last_query["value"], "active")
+        self.assertEqual(self.data.last_query["index"], "status")
         self.assertEqual(self.data.last_query["sort"], "desc")
         rejected, rejected_status = query_documents(self.data, self.blueprints, "portfolio", "org", "projects", {
-            "filter": {"ownerId": "user-1"},
+            "index": "location",
+            "prefix": "9.1",
         })
         self.assertEqual(rejected_status, 400)
         self.assertEqual(rejected["error"]["type"], "UnindexedFilter")
@@ -253,6 +271,46 @@ class DocumentRouteTests(unittest.TestCase):
         current, _current_status = get_data_type(self.blueprints, "portfolio", "character")
         self.assertEqual(current["version"], "1.0.1")
         self.assertEqual(current["migration"]["from"], "1.0.0")
+
+    def test_list_returns_schema_version_and_keeps_reading_for_a_match(self):
+        versions = [
+            ("a", "0.0.1"),
+            ("b", "0.0.2"),
+            ("c", "0.0.2+draft.2"),
+            ("d", "x.y.z"),
+            ("e", "0.0.3"),
+            ("f", "0.0.4"),
+        ]
+        for doc_id, version in versions:
+            self.data.docs[("portfolio", "org", "birds", doc_id)] = {
+                "_id": doc_id,
+                "attributes": {"name": doc_id},
+                "blueprint_version": version,
+            }
+        first, status = list_documents(
+            self.data, "portfolio", "org", "birds", limit=1, schema_version=">=0.0.3",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual([(item["id"], item["schemaVersion"]) for item in first["items"]], [("e", "0.0.3")])
+        self.assertEqual(first["cursor"], "e")
+        second, _status = list_documents(
+            self.data, "portfolio", "org", "birds", limit=1, cursor=first["cursor"], schema_version=">=0.0.3",
+        )
+        self.assertEqual([(item["id"], item["schemaVersion"]) for item in second["items"]], [("f", "0.0.4")])
+        self.assertIsNone(second["cursor"])
+
+        at_base, _status = list_documents(
+            self.data, "portfolio", "org", "birds", limit=10, schema_version=">=0.0.2",
+        )
+        self.assertEqual([item["id"] for item in at_base["items"]], ["b", "c", "e", "f"])
+        exact, _status = list_documents(
+            self.data, "portfolio", "org", "birds", limit=10, schema_version="0.0.2+draft.2",
+        )
+        self.assertEqual([item["id"] for item in exact["items"]], ["c"])
+        loaded, loaded_status = get_document(self.data, "portfolio", "org", "birds", "c")
+        self.assertEqual(loaded_status, 200)
+        self.assertEqual(loaded["schemaVersion"], "0.0.2+draft.2")
+        self.assertEqual(loaded["name"], "c")
 
 
 if __name__ == "__main__":

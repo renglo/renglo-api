@@ -1,22 +1,21 @@
 """Portfolio semantic dictionaries.
 
 A dictionary is a versioned vocabulary of terms. Ontologies and schemas
-cite a published dictionary by its id, ``name.version``. The first write is
-a draft with the placeholder version ``x.y.z``. Publishing assigns a real
-semantic version, marks that copy final, and opens a new draft for the next
-edit. A cloned dictionary remembers its origin and is updated only by pulling.
+cite a published dictionary by its id, ``name.version``. It follows the same
+draft and version lifecycle as a schema: see ``renglo.blueprint.lifecycle``.
+The first write is ``0.0.0+draft.0``, each edit is a new ``+draft.N`` snapshot
+made by ``transformDictionary``, and publishing assigns the next semantic
+version. The document ``id`` follows the version, so only a published
+dictionary has an id that another document can cite.
 """
 
 from __future__ import annotations
 
-from urllib.parse import urlparse, urlunparse
-
+from renglo.blueprint import lifecycle
 from renglo.blueprint.dictionary_format import dictionary_errors, dictionary_skeleton
+from renglo.blueprint.dictionary_steps import apply_steps
 from renglo.blueprint.dictionary_version import classify_dictionary_change
-from renglo.blueprint.semver import merge_blueprint, next_version, parse_version
 
-
-DRAFT_VERSION = "x.y.z"
 
 _HIDDEN = {
     "irn",
@@ -29,7 +28,7 @@ _HIDDEN = {
     "document",
 }
 
-_LOCKED = {"version", "status", "origin", "handle", "irn", "name", "id", "_id", "added", "modified"}
+_LOCKED = lifecycle.LOCKED | {"id"}
 
 
 def fail(error_type, message, status):
@@ -63,10 +62,6 @@ def public_dictionary(document):
     return body
 
 
-def _origin(document):
-    return str((document or {}).get("origin") or "").strip()
-
-
 def _versions(blueprints, portfolio, name):
     listed = blueprints.list_dictionary_versions(portfolio, name)
     if not isinstance(listed, dict) or listed.get("success") is False:
@@ -79,38 +74,14 @@ def _versions(blueprints, portfolio, name):
     return items, None
 
 
-def _draft(versions):
-    for item in versions:
-        if item.get("version") == DRAFT_VERSION and (item.get("status") or "draft") == "draft":
-            return item
-    return None
-
-
-def _published(versions):
-    ranked = []
-    for item in versions:
-        number = parse_version(item.get("version"))
-        if number is None:
-            continue
-        ranked.append((number, item))
-    if not ranked:
-        return None
-    ranked.sort(key=lambda pair: pair[0])
-    return ranked[-1][1]
-
-
-def _current(versions):
-    return _draft(versions) or _published(versions)
-
-
 def _refresh(name, document):
     """Fill the envelope and term ids. A term id is ``name.key`` and the document id is ``name.version``."""
     body = dictionary_skeleton(name)
     body.update(document or {})
     body["name"] = name
-    version = body.get("version") or DRAFT_VERSION
+    version = body.get("version") or lifecycle.first_version()
     if not isinstance(version, str) or not version.strip():
-        version = DRAFT_VERSION
+        version = lifecycle.first_version()
     body["version"] = version
     body["id"] = f"{name}.{version}"
     terms = body.get("terms")
@@ -138,10 +109,16 @@ def _template(name, dictionary=None):
             continue
         body[key] = value
     body["name"] = name
-    body["version"] = DRAFT_VERSION
+    body["version"] = lifecycle.first_version()
     body["status"] = "draft"
     body["origin"] = ""
+    body["transformations"] = []
     return _refresh(name, body)
+
+
+def _copy_published(name, published):
+    """A working copy of the last final dictionary. The next edit stores its own version."""
+    return _refresh(name, lifecycle.working_copy(_template(name), published, _LOCKED))
 
 
 def _store(blueprints, portfolio, name, document):
@@ -160,7 +137,7 @@ def _store(blueprints, portfolio, name, document):
 
 
 def new_dictionary(blueprints, portfolio, name, dictionary=None):
-    """Create the first draft. An existing name has to be committed or cloned."""
+    """Create the first draft. An existing name is refused."""
     dictionary_name = str(name or "").strip()
     if not dictionary_name:
         return fail("InvalidDictionary", "Dictionary name is required", 400)
@@ -170,101 +147,13 @@ def new_dictionary(blueprints, portfolio, name, dictionary=None):
     if versions:
         return fail(
             "DictionaryExists",
-            "Dictionary already exists. Change it with commitDictionary, or copy another dictionary with cloneDictionary.",
+            "Dictionary already exists. Change it with transformDictionary.",
             409,
         )
     document, error = _store(blueprints, portfolio, dictionary_name, _template(dictionary_name, dictionary))
     if error:
         return error
     return public_dictionary(document), 201
-
-
-def _latest_uri(uri):
-    """Point a versioned dictionary URI at the current copy."""
-    parts = urlparse(str(uri or "").strip())
-    segments = [segment for segment in parts.path.split("/") if segment]
-    if not segments:
-        return str(uri or "").strip()
-    tail = segments[-1]
-    if tail == "last" or tail == DRAFT_VERSION or parse_version(tail):
-        segments[-1] = "last"
-        path = "/" + "/".join(segments)
-        return urlunparse((parts.scheme, parts.netloc, path, "", "", ""))
-    return str(uri).strip()
-
-
-def _fetched(blueprints, uri):
-    loaded = blueprints.fetch_dictionary(uri)
-    if not _saved(loaded):
-        message = (loaded or {}).get("message") if isinstance(loaded, dict) else "Dictionary URI could not be read"
-        return None, fail("DictionaryUnreachable", message or "Dictionary URI could not be read", 400)
-    return loaded, None
-
-
-def clone_dictionary(blueprints, portfolio, uri):
-    """Copy a dictionary from a URI and remember that URI as its origin."""
-    source = str(uri or "").strip()
-    if not source:
-        return fail("InvalidDictionary", "Dictionary URI is required", 400)
-    remote, error = _fetched(blueprints, source)
-    if error:
-        return error
-    dictionary_name = str(remote.get("name") or "").strip()
-    if not dictionary_name:
-        return fail("InvalidDictionary", "Dictionary URI did not include a name", 400)
-    versions, error = _versions(blueprints, portfolio, dictionary_name)
-    if error:
-        return error
-    if versions:
-        return fail(
-            "DictionaryExists",
-            "Dictionary already exists. Change it with commitDictionary, or copy another dictionary with cloneDictionary.",
-            409,
-        )
-    copied = _refresh(dictionary_name, remote)
-    copied["name"] = dictionary_name
-    copied["origin"] = source
-    copied["handle"] = portfolio
-    copied.setdefault("status", remote.get("status") or "final")
-    copied.setdefault("version", remote.get("version") or "1.0.0")
-    copied["id"] = f"{dictionary_name}.{copied['version']}"
-    document, error = _store(blueprints, portfolio, dictionary_name, copied)
-    if error:
-        return error
-    return public_dictionary(document), 201
-
-
-def pull_dictionary(blueprints, portfolio, name):
-    """Replace the local copy with the latest dictionary at its origin."""
-    dictionary_name = str(name or "").strip()
-    versions, error = _versions(blueprints, portfolio, dictionary_name)
-    if error:
-        return error
-    current = _current(versions)
-    if current is None:
-        return fail("DictionaryNotFound", "Dictionary was not found", 404)
-    origin = _origin(current)
-    if not origin:
-        return fail("NotCloned", "pullDictionary only updates a dictionary that was cloned.", 400)
-    remote, error = _fetched(blueprints, _latest_uri(origin))
-    if error:
-        return error
-    copied = _refresh(dictionary_name, remote)
-    copied["name"] = dictionary_name
-    copied["origin"] = origin
-    copied["handle"] = portfolio
-    copied.setdefault("version", remote.get("version") or current.get("version") or "1.0.0")
-    copied.setdefault("status", remote.get("status") or "final")
-    copied["id"] = f"{dictionary_name}.{copied['version']}"
-    document, error = _store(blueprints, portfolio, dictionary_name, copied)
-    if error:
-        return error
-    previous = current.get("version")
-    if previous and previous != document.get("version"):
-        remover = getattr(blueprints, "delete_dictionary", None)
-        if remover:
-            remover(portfolio, dictionary_name, previous)
-    return public_dictionary(document), 200
 
 
 def get_dictionary(blueprints, portfolio, name, version=None):
@@ -279,59 +168,40 @@ def get_dictionary(blueprints, portfolio, name, version=None):
     versions, error = _versions(blueprints, portfolio, dictionary_name)
     if error:
         return error
-    current = _current(versions)
+    current = lifecycle.current(versions)
     if current is None:
         return fail("DictionaryNotFound", "Dictionary was not found", 404)
     return public_dictionary(current), 200
 
 
-def commit_dictionary(blueprints, portfolio, name, dictionary=None):
-    """Apply an update to the draft. A cloned dictionary is refused."""
+def transform_dictionary(blueprints, portfolio, name, steps):
+    """Append steps to the draft. A bad step leaves the draft unchanged."""
     dictionary_name = str(name or "").strip()
     if not dictionary_name:
         return fail("InvalidDictionary", "Dictionary name is required", 400)
+    if not isinstance(steps, list) or not steps:
+        return fail("InvalidDictionary", "At least one step is required", 400)
     versions, error = _versions(blueprints, portfolio, dictionary_name)
     if error:
         return error
     if not versions:
         return fail("DictionaryNotFound", "Dictionary was not found", 404)
-    if any(_origin(item) for item in versions):
-        return fail(
-            "ClonedDictionary",
-            "This dictionary was cloned. Pull changes with pullDictionary.",
-            400,
-        )
-    draft = _draft(versions)
+    draft = lifecycle.draft(versions)
     if draft is None:
-        base = _published(versions) or {}
-        draft = _template(dictionary_name)
-        for key, value in base.items():
-            if key in _LOCKED:
-                continue
-            draft[key] = value
-        draft["name"] = dictionary_name
-        draft["version"] = DRAFT_VERSION
-        draft["status"] = "draft"
-        draft["origin"] = ""
-    merged = merge_blueprint(draft, dictionary or {})
-    merged["name"] = dictionary_name
-    merged["version"] = DRAFT_VERSION
-    merged["status"] = "draft"
-    merged["origin"] = ""
-    document, error = _store(blueprints, portfolio, dictionary_name, merged)
+        draft = _copy_published(dictionary_name, lifecycle.published(versions))
+    edited, message = apply_steps(_refresh(dictionary_name, draft), steps)
+    if message:
+        return fail("InvalidDictionary", message, 400)
+    edited["name"] = dictionary_name
+    lifecycle.edited_draft(versions, draft, edited, steps)
+    document, error = _store(blueprints, portfolio, dictionary_name, edited)
     if error:
         return error
     return public_dictionary(document), 200
 
 
-def _assigned_version(previous, draft):
-    if previous is None:
-        return "1.0.0"
-    return next_version(previous.get("version"), classify_dictionary_change(previous, draft))
-
-
 def publish_dictionary(blueprints, portfolio, name):
-    """Freeze the draft as the next semantic version and open a new draft."""
+    """Freeze the latest draft as the next semantic version. The draft row stays."""
     dictionary_name = str(name or "").strip()
     if not dictionary_name:
         return fail("InvalidDictionary", "Dictionary name is required", 400)
@@ -340,31 +210,14 @@ def publish_dictionary(blueprints, portfolio, name):
         return error
     if not versions:
         return fail("DictionaryNotFound", "Dictionary was not found", 404)
-    if any(_origin(item) for item in versions):
-        return fail(
-            "ClonedDictionary",
-            "This dictionary was cloned. Pull changes with pullDictionary.",
-            400,
-        )
-    draft = _draft(versions)
+    draft = lifecycle.draft(versions)
     if draft is None:
         return fail("DraftNotFound", "There is no draft to publish.", 404)
-    version = _assigned_version(_published(versions), draft)
-    final = dict(draft)
+    previous = lifecycle.published(versions)
+    final = lifecycle.published_document(draft, previous)
     final["name"] = dictionary_name
-    final["version"] = version
-    final["status"] = "final"
-    final["origin"] = ""
-    final.pop("_id", None)
+    final["version"] = lifecycle.assigned_version(previous, draft, classify_dictionary_change)
     published, error = _store(blueprints, portfolio, dictionary_name, final)
-    if error:
-        return error
-    nxt = dict(published)
-    nxt["version"] = DRAFT_VERSION
-    nxt["status"] = "draft"
-    nxt["origin"] = ""
-    nxt.pop("_id", None)
-    opened, error = _store(blueprints, portfolio, dictionary_name, nxt)
     if error:
         return error
     return public_dictionary(published), 200
@@ -389,12 +242,7 @@ def list_dictionary_versions(blueprints, portfolio, name):
         return error
     if not versions:
         return fail("DictionaryNotFound", "Dictionary was not found", 404)
-    items = [
-        {"version": item.get("version"), "status": item.get("status") or "draft"}
-        for item in versions
-    ]
-    items.sort(key=lambda item: (item["version"] == DRAFT_VERSION, str(item["version"])))
-    return {"items": items}, 200
+    return {"items": lifecycle.version_items(versions)}, 200
 
 
 def deprecate_dictionary(blueprints, portfolio, name, version):

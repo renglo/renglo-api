@@ -129,6 +129,11 @@ def create_app(config=None, config_path=None):
     app.register_blueprint(app_session)
     app.register_blueprint(app_timeseries)
     app.register_blueprint(app_llm)
+
+    from renglo_api.legacy_guard import install_legacy_guard
+    from renglo_api.routes import auth_routes
+
+    install_legacy_guard(app, lambda: auth_routes.AUC)
     
     # Template Filters
     @app.template_filter()

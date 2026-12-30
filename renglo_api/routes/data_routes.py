@@ -82,6 +82,9 @@ def route_a_b_get(portfolio, org, ring):
         all = True
     
     if all or refresh:  # Check if 'all' or 'refresh' is present
+        allowed = DAC.authorize_collection(portfolio, org, ring, 'query')
+        if not allowed.get('success'):
+            return jsonify(allowed), allowed.get('status', 403)
         file_path = f'data/{portfolio}/{org}/{ring}'
         files = FilesModel(config=current_app.renglo_config)
         
@@ -188,6 +191,8 @@ def route_a_b_query(portfolio, org, ring):
     }
        
     response = DAC.get_a_b_query(query)
+    if isinstance(response, dict) and response.get('success') is False and response.get('status') in (401, 403):
+        return jsonify(response), response['status']
     if isinstance(response, dict) and isinstance(response.get('error'), dict) and response['error'].get('type') == 'CollectionDeleted':
         return jsonify(response), response.get('status', 409)
     return response, 200
